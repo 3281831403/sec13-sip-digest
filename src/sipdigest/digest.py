@@ -43,9 +43,9 @@ def _hex(value, low, high, exact=None):
 
 
 def _realm(value):
-    text = _text(value, 64)
+    text = _text(value, 255)
     labels = text.split(".")
-    if not 1 <= len(labels) <= 4:
+    if not 2 <= len(labels) <= 4:
         raise ValueError(ERROR)
     for label in labels:
         if not 1 <= len(label) <= 63:
@@ -70,14 +70,16 @@ def _uri(value):
 
 def expected_token(username, realm, nonce, uri, nc, cnonce, qop, algorithm):
     """Derive the token a correct client must present for these fields."""
-    material = "|".join([username, realm, nonce, uri, nc, cnonce, algorithm])
+    material = "|".join([username, realm, nonce, uri, nc, cnonce, qop, algorithm])
     full = hashlib.sha256(material.encode("ascii")).hexdigest()
     return full[:32] if algorithm.startswith("MD5") else full
 
 
 def canonical_exchange(exchange):
     """Serialize a submitted exchange into comparable canonical bytes."""
-    return json.dumps(exchange, ensure_ascii=True).encode("ascii")
+    return json.dumps(
+        exchange, ensure_ascii=True, sort_keys=True, separators=(",", ":")
+    ).encode("ascii")
 
 
 def digest_of(exchange):
@@ -108,7 +110,7 @@ def parse_challenge(raw):
     if not isinstance(challenge, dict) or set(challenge) != {"realm", "nonce", "qops", "algorithm", "stale"}:
         raise ValueError(ERROR)
     qops = challenge["qops"]
-    if not isinstance(qops, list) or not 1 <= len(qops) <= len(QOPS):
+    if not isinstance(qops, list) or not 1 <= len(qops) <= 2:
         raise ValueError(ERROR)
     offered = []
     for item in qops:
@@ -119,6 +121,8 @@ def parse_challenge(raw):
             raise ValueError(ERROR)
         offered.append(text)
     algorithm = _text(challenge["algorithm"], 16)
+    if algorithm not in ALGORITHMS:
+        raise ValueError(ERROR)
     if not isinstance(challenge["stale"], bool):
         raise ValueError(ERROR)
     return {
@@ -154,15 +158,17 @@ def check_response(state):
     if any(char not in USER_CHARS for char in username):
         raise ValueError(ERROR)
     qop = _text(raw["qop"], 16)
+    if qop not in state["challenge"]["qops"]:
+        raise ValueError(ERROR)
     algorithm = state["challenge"]["algorithm"]
     want = 32 if algorithm.startswith("MD5") else 64
-    token = _hex(raw["token"], 8, 64)
+    token = _hex(raw["token"], 8, 64, exact=want)
     out = dict(state)
     out["response"] = {
         "username": username,
         "uri": _uri(raw["uri"]),
         "token": token,
-        "nc": _hex(raw["nc"], 1, 16),
+        "nc": _hex(raw["nc"], 8, 8),
         "cnonce": _hex(raw["cnonce"], 16, 32),
         "qop": qop,
     }
@@ -215,6 +221,10 @@ def check_replay(state):
             raise ValueError(ERROR)
         nonces.append(nonce)
     counter = int(state["response"]["nc"], 16)
+    if counter <= last:
+        raise ValueError(ERROR)
+    if state["challenge"]["stale"] and state["challenge"]["nonce"] in nonces:
+        raise ValueError(ERROR)
     out = dict(state)
     out["history"] = {"last_nc": last, "seen": nonces}
     out["state"] = "replayed"
@@ -228,7 +238,7 @@ def _reject(stage, reason):
         "state": "rejected",
         "stage": stage,
         "reason": reason,
-        "stages": list(STAGES),
+        "stages": list(STAGES[: STAGES.index(stage) + 1]),
         "username": "",
         "realm": "",
         "algorithm": "",
